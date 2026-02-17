@@ -8,6 +8,7 @@ CTkToolTip
 faster-whisper
 Pillow
 pyannote.audio>=4
+parakeet-mlx
 pyinstaller
 pyobjc
 python-i18n

@@ -449,6 +449,9 @@ class TranscriptionJob:
         # Language and model settings
         self.language_name: str = 'Auto'
         self.whisper_model: str = ''  # path to the model
+        self.asr_engine: str = 'whisper'
+        self.asr_model_id: str = ''
+        self.asr_backend: str = ''
         
         # Processing options
         self.speaker_detection: str = 'auto'
@@ -540,6 +543,13 @@ class TranscriptionJob:
             if not model_disp:
                 model_disp = str(self.whisper_model)
             lines.append(f"{t('label_whisper_model')} {model_disp}")
+        except Exception:
+            pass
+
+        # Engine (only when not whisper)
+        try:
+            if getattr(self, 'asr_engine', 'whisper') != 'whisper':
+                lines.append(f"Engine {self.asr_engine}")
         except Exception:
             pass
 
@@ -675,6 +685,7 @@ class TranscriptionQueue:
 def create_transcription_job(audio_file=None, transcript_file=None, start_time=None, stop_time=None,
                            language_name=None, whisper_model_name=None, speaker_detection=None,
                            overlapping=None, timestamps=None, disfluencies=None, pause=None,
+                           asr_engine=None, asr_model_id=None, asr_backend=None,
                            cli_mode=False) -> TranscriptionJob:
     """Create a TranscriptionJob with all default values
     
@@ -710,6 +721,9 @@ def create_transcription_job(audio_file=None, transcript_file=None, start_time=N
     
     # Model (will be validated later when we have access to the app instance)
     job.whisper_model = whisper_model_name or 'precise'
+    job.asr_engine = asr_engine or 'whisper'
+    job.asr_model_id = asr_model_id or ''
+    job.asr_backend = asr_backend or ''
     
     # Processing options with defaults
     job.speaker_detection = speaker_detection if speaker_detection is not None else 'auto'
@@ -1459,16 +1473,19 @@ class App(ctk.CTk):
     # Events and Methods
 
     def get_whisper_models(self):
-        self.whisper_model_paths = {}
+        self.asr_model_meta = {}
+
+        def add_model(name, meta):
+            if name in self.asr_model_meta:
+                self.logn(t('err_invalid_model', name), 'error')
+            else:
+                self.asr_model_meta[name] = meta
         
         def collect_models(dir):        
             for entry in os.listdir(dir):
                 entry_path = os.path.join(dir, entry)
                 if os.path.isdir(entry_path):
-                    if entry in self.whisper_model_paths:
-                        self.logn(t('err_invalid_model', entry), 'error')
-                    else:
-                        self.whisper_model_paths[entry]=entry_path 
+                    add_model(entry, {"engine": "whisper", "path": entry_path})
        
         # collect system models:
         collect_models(os.path.join(app_dir, 'models'))
@@ -1476,7 +1493,25 @@ class App(ctk.CTk):
         # collect user defined models:        
         collect_models(self.user_models_dir)
 
-        return list(self.whisper_model_paths.keys())
+        # add parakeet v3 entry
+        try:
+            if platform.system() == "Darwin":
+                parakeet_meta = {
+                    "engine": "parakeet",
+                    "backend": "mlx",
+                    "model_id": "mlx-community/parakeet-tdt-0.6b-v3",
+                }
+            else:
+                parakeet_meta = {
+                    "engine": "parakeet",
+                    "backend": "nemo",
+                    "model_id": "nvidia/parakeet-tdt-0.6b-v3",
+                }
+            add_model("parakeet-v3", parakeet_meta)
+        except Exception:
+            pass
+
+        return list(self.asr_model_meta.keys())
     
     def on_whisper_model_selected(self, value):
         print(self.option_menu_whisper_model.old_value)
@@ -2262,16 +2297,16 @@ class App(ctk.CTk):
         if val != '':
             stop_time = utils.str_to_ms(val)
         
-        # Get whisper model path
-        sel_whisper_model = self.option_menu_whisper_model.get()
-        if sel_whisper_model not in self.whisper_model_paths.keys():
-            raise FileNotFoundError(f"The whisper model '{sel_whisper_model}' does not exist.")
-        whisper_model_path = self.whisper_model_paths[sel_whisper_model]
-        
+        # Get model metadata
+        sel_model = self.option_menu_whisper_model.get()
+        if sel_model not in self.asr_model_meta:
+            raise FileNotFoundError(f"The model '{sel_model}' does not exist.")
+        model_meta = self.asr_model_meta[sel_model]
+
         queue = TranscriptionQueue()
         if len(self.audio_files_list) != len(self.transcript_files_list):
             self.create_default_transcript_names()
-        
+
         for i in range(len(self.audio_files_list)):
             job = create_transcription_job(
                 audio_file=self.audio_files_list[i],
@@ -2279,12 +2314,15 @@ class App(ctk.CTk):
                 start_time=start_time,
                 stop_time=stop_time,
                 language_name=self.option_menu_language.get(),
-                whisper_model_name=whisper_model_path,  # Pass the full path
+                whisper_model_name=model_meta.get("path", ""),
                 speaker_detection=self.option_menu_speaker.get(),
                 overlapping=self.check_box_overlapping.get(),
                 timestamps=self.check_box_timestamps.get(),
                 disfluencies=self.check_box_disfluencies.get(),
                 pause=self.option_menu_pause.get(),  # Pass string value
+                asr_engine=model_meta.get("engine", "whisper"),
+                asr_model_id=model_meta.get("model_id", ""),
+                asr_backend=model_meta.get("backend", ""),
                 cli_mode=False
             )
             # Handle VTT format warnings in GUI mode
@@ -2942,17 +2980,20 @@ class App(ctk.CTk):
                             pass
                     
                     try:
-                        info = self._run_whisper_subprocess_stream(tmp_audio_file, job, on_segment)
+                        if job.asr_engine == 'parakeet':
+                            info = self._run_parakeet_subprocess_stream(tmp_audio_file, job, on_segment)
+                        else:
+                            info = self._run_whisper_subprocess_stream(tmp_audio_file, job, on_segment)
                         transcription_success = True
                         # if self.cancel:
-                        #    raise Exception(t('err_user_cancelation')) 
-                        
+                        #    raise Exception(t('err_user_cancelation'))
+
                         job.has_partial_transcript = False # transcript is finished
                         self.logn()
                         self.logn()
                         self.logn(t('transcription_finished'), 'highlight')
                     except Exception as err:
-                        if self._handle_cuda_fallback('whisper', err):
+                        if self._handle_cuda_fallback(job.asr_engine, err):
                             retry_cuda = True
                         else:
                             raise
@@ -3049,7 +3090,7 @@ class App(ctk.CTk):
                 return True
             return False
 
-        if component == 'whisper':
+        if component in ('whisper', 'parakeet'):
             if force_whisper_cpu:
                 return False
             prompt = t('whisper_cuda_error_prompt', error=message)
@@ -3183,6 +3224,116 @@ class App(ctk.CTk):
             except Exception:
                 pass
             # Clear exposed handles
+            self._mp_proc = None
+            self._mp_queue = None
+
+        class _Info:
+            __slots__ = ("duration",)
+            def __init__(self, d):
+                self.duration = d.get('duration')
+        info_obj = _Info(info or {})
+        return info_obj
+
+    def _run_parakeet_subprocess_stream(self, tmp_audio_file: str, job, on_segment):
+        """Spawn a subprocess to run Parakeet and stream segments.
+        Mirrors _run_whisper_subprocess_stream but uses parakeet_mp_worker.
+        """
+        global force_whisper_cpu
+        # Language code
+        language_code = None
+        if job.language_name not in ('Auto', 'Multilingual'):
+            try:
+                language_code = languages[job.language_name]
+            except Exception:
+                language_code = None
+
+        args = {
+            "model_id": job.asr_model_id,
+            "backend": job.asr_backend,
+            "device": 'cpu' if force_whisper_cpu else 'auto',
+            "audio_path": tmp_audio_file,
+            "language_name": job.language_name,
+            "language_code": language_code,
+            "locale": app_locale,
+        }
+
+        # Spawn child process using spawn start method
+        ctx = mp.get_context("spawn")
+        q = ctx.Queue()
+        from parakeet_mp_worker import parakeet_proc_entrypoint
+        proc = ctx.Process(target=parakeet_proc_entrypoint, args=(args, q))
+        proc.start()
+        self._mp_proc = proc
+        self._mp_queue = q
+
+        info = None
+        try:
+            while True:
+                try:
+                    msg = q.get(timeout=0.1)
+                except pyqueue.Empty:
+                    if self.cancel:
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                        raise Exception(t('err_user_cancelation'))
+                    if not proc.is_alive():
+                        exitcode = proc.exitcode
+                        self.logn(f"Parakeet worker exited unexpectedly (code {exitcode}).", 'error')
+                        raise Exception('Subprocess terminated unexpectedly')
+                    continue
+
+                mtype = msg.get("type") if isinstance(msg, dict) else None
+                if mtype == "log":
+                    level = msg.get("level", "info")
+                    txt = msg.get("msg", "")
+                    if level == 'error':
+                        self.logn(txt, 'error')
+                    else:
+                        self.logn(txt)
+                elif mtype == "progress":
+                    pct = msg.get("pct")
+                    try:
+                        if pct is not None:
+                            self.set_progress(3, float(pct), job.speaker_detection)
+                    except Exception:
+                        pass
+                elif mtype == "segment":
+                    seg = msg.get("segment") or {}
+                    try:
+                        on_segment(seg)
+                    except Exception:
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                        raise
+                elif mtype == "result":
+                    if msg.get("ok"):
+                        info = msg.get("info", {})
+                    else:
+                        err = msg.get('error', 'Parakeet transcription failed')
+                        trc = msg.get('trace')
+                        self.logn(f"Parakeet transcription failed: {err}", 'error')
+                        if trc:
+                            self.logn(trc, where='file')
+                        raise Exception(err)
+                    break
+        finally:
+            try:
+                proc.join(timeout=0.2)
+            except Exception:
+                pass
+            if proc.is_alive():
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            try:
+                proc.close()
+            except Exception:
+                pass
             self._mp_proc = None
             self._mp_queue = None
 
@@ -3396,8 +3547,12 @@ def run_cli_mode(args):
         # Create job from CLI arguments
         job = create_job_from_cli_args(args)
         
-        # Set the whisper model path
-        job.whisper_model = app.whisper_model_paths[args.model]
+        # Set the model from metadata
+        model_meta = app.asr_model_meta[args.model]
+        job.whisper_model = model_meta.get("path", "")
+        job.asr_engine = model_meta.get("engine", "whisper")
+        job.asr_model_id = model_meta.get("model_id", "")
+        job.asr_backend = model_meta.get("backend", "")
         
         # Validate files
         if not os.path.exists(job.audio_file):
