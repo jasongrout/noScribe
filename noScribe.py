@@ -2868,27 +2868,9 @@ class App(ctk.CTk):
 
                         # check for pauses and mark them in the transcript
                         if (job.pause > 0) and (start - last_segment_end >= job.pause * 1000): # (more than x seconds with no speech)
-                            pause_len = round((start - last_segment_end)/1000)
-                            if pause_len >= 60: # longer than 60 seconds
-                                pause_str = ' ' + t('pause_minutes', minutes=round(pause_len/60))
-                            elif pause_len >= 10: # longer than 10 seconds
-                                pause_str = ' ' + t('pause_seconds', seconds=pause_len)
-                            else: # less than 10 seconds
-                                pause_str = ' (' + (job.pause_marker * pause_len) + ')'
-
-                            if first_segment:
-                                pause_str = pause_str.lstrip() + ' '
-
-                            orig_audio_start_pause = job.start + last_segment_end
-                            orig_audio_end_pause = job.start + start
-                            a = d.createElement('a')
-                            a.name = f'ts_{orig_audio_start_pause}_{orig_audio_end_pause}_{speaker}'
-                            a.appendText(pause_str)
-                            p.appendChild(a)
-                            self.log(pause_str)
-                            if first_segment:
-                                self.logn()
-                                self.logn()
+                            p = d.createElement('p')
+                            main_body.appendChild(p)
+                            self.log(' [pause] ')
                         last_segment_end = end
 
                         # write text to the doc
